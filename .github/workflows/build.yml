@@ -17,6 +17,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          # Полная история нужна, чтобы определять самый новый загруженный ZIP по дате коммита
+          fetch-depth: 0
 
       - name: Setup Java 21
         uses: actions/setup-java@v4
@@ -29,7 +32,46 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
+      - name: Find & extract latest ZIP project
+        id: find-project
+        shell: bash
+        run: |
+          BEST_ZIP=""
+          BEST_KEY=""
+          while IFS= read -r -d '' z; do
+            TS=$(git log -1 --format="%ct" -- "$z" 2>/dev/null || echo 0)
+            TS=${TS:-0}
+            KEY=$(printf "%012d|%s" "$TS" "$z")
+            if [ -z "$BEST_KEY" ] || [ "$(printf '%s\n%s\n' "$BEST_KEY" "$KEY" | sort -V | tail -n 1)" = "$KEY" ]; then
+              BEST_KEY="$KEY"
+              BEST_ZIP="$z"
+            fi
+          done < <(find . -maxdepth 3 -type f -name "*.zip" -not -path './.git/*' -not -path './_build_src/*' -print0)
+
+          SEARCH_ROOT="."
+          if [ -n "$BEST_ZIP" ]; then
+            echo "Selected ZIP: $BEST_ZIP"
+            rm -rf _build_src
+            mkdir -p _build_src
+            python3 -m zipfile -e "$BEST_ZIP" _build_src
+            SEARCH_ROOT="_build_src"
+          else
+            echo "No ZIP found, looking for unpacked Gradle project in repository..."
+          fi
+
+          PROJECT_FILE=$(find "$SEARCH_ROOT" -maxdepth 4 \( -name "settings.gradle" -o -name "settings.gradle.kts" \) | head -n 1)
+          if [ -z "$PROJECT_FILE" ]; then
+            echo "ERROR: settings.gradle не найден ни в ZIP, ни в репозитории."
+            find "$SEARCH_ROOT" -maxdepth 3
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$PROJECT_FILE")
+          echo "Found Gradle project in: $PROJECT_DIR"
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
       - name: Build JAR
+        working-directory: ${{ steps.find-project.outputs.dir }}
         run: gradle build --no-daemon --stacktrace
 
       - name: Upload built JAR artifact
@@ -37,7 +79,7 @@ jobs:
         with:
           name: antarctica-neoforge-1.21.1-jar
           path: |
-            build/libs/*.jar
-            !build/libs/*-sources.jar
-            !build/libs/*-javadoc.jar
+            ${{ steps.find-project.outputs.dir }}/build/libs/*.jar
+            !${{ steps.find-project.outputs.dir }}/build/libs/*-sources.jar
+            !${{ steps.find-project.outputs.dir }}/build/libs/*-javadoc.jar
           if-no-files-found: error
